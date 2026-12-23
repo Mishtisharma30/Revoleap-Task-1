@@ -1,0 +1,79 @@
+# Reference pipeline for GitHub Actions.
+# UNTESTED against AWS. Lines marked PSEUDOCODE need the real application.
+# To run it, copy this file to .github/workflows/deploy.yml at the repository root.
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write        # OIDC login; no stored AWS keys
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit and integration tests (PSEUDOCODE)
+        run: |
+          echo "PSEUDOCODE: install dependencies, start PostgreSQL, apply sql/schema.sql, run tests"
+          exit 1   # fail closed until real tests replace this
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: build
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - id: push
+        name: Build once, push, record the digest (needs the application Dockerfile)
+        env:
+          REPO: ${{ steps.ecr.outputs.registry }}/placement-api
+        run: |
+          docker build -t "$REPO:$GITHUB_SHA" .
+          docker push "$REPO:$GITHUB_SHA"
+          echo "image=$(docker inspect --format='{{index .RepoDigests 0}}' "$REPO:$GITHUB_SHA")" >> "$GITHUB_OUTPUT"
+
+  staging:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Database migration (PSEUDOCODE)
+        run: echo "PSEUDOCODE - run backward-compatible migration as a one-off ECS task"
+      - name: Deploy and smoke test, roll back on failure
+        run: bash task-1/pipeline/deploy.sh "${{ vars.ECS_CLUSTER }}" "${{ vars.ECS_SERVICE }}" "${{ needs.build.outputs.image }}" "${{ vars.BASE_URL }}"
+
+  production:
+    needs: [build, staging]
+    runs-on: ubuntu-latest
+    environment: production     # configure required reviewers; hold releases 08:00-10:00 on opening days
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Database migration (PSEUDOCODE)
+        run: echo "PSEUDOCODE - run backward-compatible migration as a one-off ECS task"
+      - name: Deploy the same digest, roll back on failure
+        run: bash task-1/pipeline/deploy.sh "${{ vars.ECS_CLUSTER }}" "${{ vars.ECS_SERVICE }}" "${{ needs.build.outputs.image }}" "${{ vars.BASE_URL }}"
